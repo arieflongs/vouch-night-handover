@@ -53,5 +53,6 @@ Rules and prompts must generalize to unseen hotels/logs, while staying verified 
 
 ## Git Workflow
 - Make small, atomic commits per phase.
+- **No auto-commit (Fase 2+)**: Always present a summary of changes along with `pnpm typecheck` and `pnpm test` results, and wait for explicit user approval before running `git commit`.
 - **Never squash commits** (full commit history is an assessment deliverable).
 - Keep `.dev.vars`, `.env*`, and API keys untracked.
