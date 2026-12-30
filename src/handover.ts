@@ -14,6 +14,7 @@ export interface GenerateHandoverOptions {
   generator?: LlmGenerator;
   apiKey?: string;
   model?: string;
+  fallbackModels?: string[];
   timeoutMs?: number;
   requestId: string;
 }
@@ -73,6 +74,7 @@ export async function generateHandover(
       ? createGeminiGenerator({
           apiKey: options.apiKey.trim(),
           model: options.model,
+          fallbackModels: options.fallbackModels,
           timeoutMs: options.timeoutMs,
         })
       : null);

@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { env } from 'hono/adapter';
-import type { LlmGenerator } from './gemini';
+import { parseFallbackModels, type LlmGenerator } from './gemini';
 import { generateHandover } from './handover';
 import { logStructured } from './logger';
 import { CLIENT_APP_JS, renderIndexHtml, SECURITY_HEADERS } from './ui';
@@ -15,7 +15,23 @@ export const MAX_BODY_BYTES = 512 * 1024;
 export type AppBindings = {
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;
+  GEMINI_FALLBACK_MODELS?: string;
 };
+
+function sanitizeGenerationErrorMessage(err: HandoverGenerationError): string {
+  switch (err.code) {
+    case 'LLM_TIMEOUT':
+      return 'Handover generation timed out. Please retry in a moment.';
+    case 'MISSING_API_KEY':
+      return 'Handover generation service is not configured.';
+    case 'LLM_UPSTREAM_ERROR':
+    case 'LLM_NETWORK_ERROR':
+    case 'LLM_INVALID_OUTPUT':
+      return 'AI generation service is temporarily unavailable. Please retry in a moment.';
+    default:
+      return 'Handover generation failed. Please retry in a moment.';
+  }
+}
 
 export interface CreateAppOptions {
   generator?: LlmGenerator;
@@ -167,6 +183,10 @@ export function createApp(options: CreateAppOptions = {}) {
         generator: options.generator,
         apiKey: runtimeEnv.GEMINI_API_KEY,
         model: runtimeEnv.GEMINI_MODEL,
+        fallbackModels:
+          runtimeEnv.GEMINI_FALLBACK_MODELS !== undefined
+            ? parseFallbackModels(runtimeEnv.GEMINI_FALLBACK_MODELS)
+            : undefined,
         timeoutMs: options.timeoutMs,
         requestId,
       });
@@ -174,13 +194,18 @@ export function createApp(options: CreateAppOptions = {}) {
     } catch (err) {
       if (err instanceof HandoverGenerationError) {
         return c.json(
-          { error: err.message, code: err.code, requestId },
+          { error: sanitizeGenerationErrorMessage(err), code: err.code, requestId },
           err.httpStatus,
         );
       }
       if (err instanceof GroundingVerificationError) {
         return c.json(
-          { error: err.message, code: err.code, requestId },
+          {
+            error:
+              'Generated handover failed grounding verification and was blocked for safety. Please retry.',
+            code: err.code,
+            requestId,
+          },
           err.httpStatus,
         );
       }

@@ -322,7 +322,7 @@ export function renderIndexHtml(): string {
 <body>
   <header>
     <h1>Vouch Night-Shift Handover</h1>
-    <p>Action-first morning briefing with verbatim source verification (anti-XSS DOM rendering).</p>
+    <p>Action-first morning briefing with verbatim source verification.</p>
   </header>
 
   <main>
@@ -335,7 +335,6 @@ export function renderIndexHtml(): string {
         <button type="button" class="primary" id="btnGenerate">Generate Handover</button>
         <button type="button" id="btnLoadSample">Load Sample</button>
         <button type="button" id="btnEmptyFeed">Empty Feed</button>
-        <button type="button" id="btnXssTest">Append XSS Test Event</button>
       </div>
       <p id="sampleStatus" class="muted" style="margin: 8px 0 0;"></p>
     </section>
@@ -343,6 +342,9 @@ export function renderIndexHtml(): string {
     <section class="panel">
       <details id="payloadDetails">
         <summary>Inspect / edit raw JSON &amp; prose input payload</summary>
+        <div class="controls" style="margin-top: 10px;">
+          <button type="button" id="btnXssTest">Append XSS Test Event</button>
+        </div>
         <div class="editor-grid">
           <div class="editor-field">
             <label for="hotelInput">hotel (JSON)</label>
@@ -428,8 +430,18 @@ export const CLIENT_APP_JS = `'use strict';
   var sourceInspector = document.getElementById('sourceInspector');
 
   var lastPayload = null;
+  var inputsDirty = false;
   var currentSources = {};
   var selectedCardEl = null;
+
+  [morningDateEl, hotelInput, eventsInput, proseInput].forEach(function (el) {
+    el.addEventListener('input', function () {
+      inputsDirty = true;
+    });
+    el.addEventListener('change', function () {
+      inputsDirty = true;
+    });
+  });
 
   function makeEl(tag, className, text) {
     var el = document.createElement(tag);
@@ -615,6 +627,7 @@ export const CLIENT_APP_JS = `'use strict';
 
   async function submitHandover(payload) {
     lastPayload = payload;
+    inputsDirty = false;
     clearError();
     setLoading(true);
     try {
@@ -632,10 +645,41 @@ export const CLIENT_APP_JS = `'use strict';
       }
 
       if (!res.ok) {
-        var errMsg =
-          (body && body.error ? body.error : 'Request failed with HTTP ' + res.status) +
-          (body && body.requestId ? ' (requestId: ' + body.requestId + ')' : '');
-        showError(errMsg);
+        var reqSuffix = body && body.requestId ? ' (requestId: ' + body.requestId + ')' : '';
+        var errMsg;
+        if (res.status >= 500) {
+          if (res.status === 504 || (body && body.code === 'LLM_TIMEOUT')) {
+            errMsg = 'Handover generation timed out. Please retry in a moment.';
+          } else if (body && body.code === 'GROUNDING_VERIFICATION_FAILED') {
+            errMsg = 'Generated handover failed grounding verification and was blocked for safety. Please retry.';
+          } else if (body && body.code === 'MISSING_API_KEY') {
+            errMsg = 'Handover generation service is not configured.';
+          } else {
+            errMsg = 'AI generation service is temporarily unavailable. Please retry in a moment.';
+          }
+        } else if (
+          res.status === 400 &&
+          body &&
+          body.code === 'VALIDATION_ERROR' &&
+          Array.isArray(body.details) &&
+          body.details.length > 0
+        ) {
+          var summary = body.details
+            .slice(0, 4)
+            .map(function (d) {
+              var path = d && d.path ? d.path : 'payload';
+              var msg = d && d.message ? d.message : 'invalid value';
+              return path + ' — ' + msg;
+            })
+            .join('; ');
+          if (body.details.length > 4) {
+            summary += '; +' + (body.details.length - 4) + ' more issue(s)';
+          }
+          errMsg = 'Invalid request payload: ' + summary;
+        } else {
+          errMsg = body && body.error ? body.error : 'Request failed with HTTP ' + res.status;
+        }
+        showError(errMsg + reqSuffix);
         return;
       }
 
@@ -713,6 +757,8 @@ export const CLIENT_APP_JS = `'use strict';
   btnEmptyFeed.addEventListener('click', function () {
     eventsInput.value = '[]';
     proseInput.value = '';
+    inputsDirty = false;
+    sampleStatusEl.textContent = 'Empty feed loaded (0 events, no prose log).';
     try {
       submitHandover(buildPayloadFromInputs());
     } catch (err) {
@@ -729,6 +775,14 @@ export const CLIENT_APP_JS = `'use strict';
       showError('Cannot append XSS test event: ' + err.message);
       return;
     }
+    var alreadyExists = events.some(function (ev) {
+      return ev && ev.id === 'evt_xss_test';
+    });
+    if (alreadyExists) {
+      sampleStatusEl.textContent = 'XSS test event (evt_xss_test) is already in the payload.';
+      document.getElementById('payloadDetails').setAttribute('open', 'open');
+      return;
+    }
     var morning = morningDateEl.value || '2026-05-30';
     events.push({
       id: 'evt_xss_test',
@@ -740,19 +794,20 @@ export const CLIENT_APP_JS = `'use strict';
       status: 'pending',
     });
     eventsInput.value = JSON.stringify(events, null, 2);
+    inputsDirty = true;
     sampleStatusEl.textContent = 'Appended evt_xss_test. Click "Generate Handover" to verify literal escaped rendering.';
     document.getElementById('payloadDetails').setAttribute('open', 'open');
   });
 
   btnRetry.addEventListener('click', function () {
-    if (lastPayload) {
+    if (!inputsDirty && lastPayload) {
       submitHandover(lastPayload);
-    } else {
-      try {
-        submitHandover(buildPayloadFromInputs());
-      } catch (err) {
-        showError(err.message);
-      }
+      return;
+    }
+    try {
+      submitHandover(buildPayloadFromInputs());
+    } catch (err) {
+      showError(err.message);
     }
   });
 

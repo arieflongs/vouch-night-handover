@@ -142,19 +142,50 @@ export function buildPromptPayload(
   return { systemInstruction, userPrompt };
 }
 
+export const DEFAULT_FALLBACK_MODELS = [
+  'gemini-3.1-flash-lite',
+  'gemini-3.8-flash',
+] as const;
+
+export function parseFallbackModels(raw?: string): string[] {
+  if (!raw || !raw.trim()) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(',')) {
+    const cleaned = part.trim().replace(/^models\//i, '');
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
+  }
+  return out;
+}
+
 export interface GeminiGeneratorOptions {
   apiKey: string;
   model?: string;
+  fallbackModels?: string[];
   timeoutMs?: number;
   retryDelayMs?: number;
   fetchFn?: typeof fetch;
 }
 
 export function createGeminiGenerator(options: GeminiGeneratorOptions): LlmGenerator {
-  const model = (options.model?.trim() || 'gemini-3.5-flash-lite').replace(/^models\//i, '');
-  const timeoutMs = options.timeoutMs ?? 25000;
+  const primaryModel = (options.model?.trim() || 'gemini-3.5-flash-lite').replace(/^models\//i, '');
+  const rawFallbacks =
+    options.fallbackModels !== undefined ? options.fallbackModels : [...DEFAULT_FALLBACK_MODELS];
+  const candidateModels = [primaryModel];
+  for (const fb of rawFallbacks) {
+    const cleaned = fb.trim().replace(/^models\//i, '');
+    if (cleaned && !candidateModels.includes(cleaned)) {
+      candidateModels.push(cleaned);
+    }
+  }
+  // If only one model is configured, allow 1 retry on the same model for transient errors.
+  const attemptModels =
+    candidateModels.length === 1 ? [primaryModel, primaryModel] : candidateModels;
+
+  const timeoutMs = options.timeoutMs ?? 30000;
   const fetchFn = options.fetchFn ?? fetch;
-  const maxAttempts = 2;
   const retryDelayMs = options.retryDelayMs ?? 600;
 
   return {
@@ -165,35 +196,37 @@ export function createGeminiGenerator(options: GeminiGeneratorOptions): LlmGener
         input.window,
       );
 
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-      const isLegacySamplingModel = /^gemini-(1\.|2\.)/i.test(model);
-      const generationConfig: Record<string, unknown> = {
-        responseMimeType: 'application/json',
-        responseSchema: GEMINI_RESPONSE_SCHEMA,
-        maxOutputTokens: 4096,
-      };
-      if (isLegacySamplingModel) {
-        generationConfig.temperature = 0;
-      }
-
-      const requestBody = JSON.stringify({
-        systemInstruction: {
-          parts: [{ text: systemInstruction }],
-        },
-        contents: [
-          {
-            role: 'user',
-            parts: [{ text: userPrompt }],
-          },
-        ],
-        generationConfig,
-      });
-
       const deadline = Date.now() + timeoutMs;
       let response: Response | null = null;
+      let activeModel = primaryModel;
       let lastUpstreamMessage = '';
 
-      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      for (let attempt = 0; attempt < attemptModels.length; attempt++) {
+        activeModel = attemptModels[attempt];
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(activeModel)}:generateContent`;
+        const isLegacySamplingModel = /^gemini-(1\.|2\.)/i.test(activeModel);
+        const generationConfig: Record<string, unknown> = {
+          responseMimeType: 'application/json',
+          responseSchema: GEMINI_RESPONSE_SCHEMA,
+          maxOutputTokens: 4096,
+        };
+        if (isLegacySamplingModel) {
+          generationConfig.temperature = 0;
+        }
+
+        const requestBody = JSON.stringify({
+          systemInstruction: {
+            parts: [{ text: systemInstruction }],
+          },
+          contents: [
+            {
+              role: 'user',
+              parts: [{ text: userPrompt }],
+            },
+          ],
+          generationConfig,
+        });
+
         const remainingMs = Math.max(1000, deadline - Date.now());
         const controller = new AbortController();
         const timeoutHandle = setTimeout(() => controller.abort(), remainingMs);
@@ -217,7 +250,8 @@ export function createGeminiGenerator(options: GeminiGeneratorOptions): LlmGener
               err,
             );
           }
-          if (attempt < maxAttempts && deadline - Date.now() > retryDelayMs + 1000) {
+          const hasMoreAttempts = attempt + 1 < attemptModels.length;
+          if (hasMoreAttempts && deadline - Date.now() > retryDelayMs + 1000) {
             await delay(retryDelayMs);
             continue;
           }
@@ -237,11 +271,12 @@ export function createGeminiGenerator(options: GeminiGeneratorOptions): LlmGener
 
         const bodyPreview = await response.text().catch(() => '');
         const clipped = bodyPreview.slice(0, 300).replace(/\s+/g, ' ').trim();
-        lastUpstreamMessage = `Gemini API returned HTTP ${response.status}${clipped ? `: ${clipped}` : ''}`;
+        lastUpstreamMessage = `Gemini API (${activeModel}) returned HTTP ${response.status}${clipped ? `: ${clipped}` : ''}`;
 
         const isTransient = response.status === 429 || response.status === 503;
-        if (isTransient && attempt < maxAttempts && deadline - Date.now() > retryDelayMs + 1500) {
-          await delay(retryDelayMs * attempt);
+        const hasMoreAttempts = attempt + 1 < attemptModels.length;
+        if (isTransient && hasMoreAttempts && deadline - Date.now() > retryDelayMs + 1500) {
+          await delay(retryDelayMs);
           response = null;
           continue;
         }
@@ -251,7 +286,7 @@ export function createGeminiGenerator(options: GeminiGeneratorOptions): LlmGener
 
       if (!response || !response.ok) {
         throw new HandoverGenerationError(
-          lastUpstreamMessage || 'Gemini API failed after retries',
+          lastUpstreamMessage || 'Gemini API failed after retries and fallbacks',
           'LLM_UPSTREAM_ERROR',
           502,
         );
@@ -302,7 +337,7 @@ export function createGeminiGenerator(options: GeminiGeneratorOptions): LlmGener
 
       return {
         output: validated.data,
-        model,
+        model: activeModel,
         rawTextLength: candidateText.length,
       };
     },

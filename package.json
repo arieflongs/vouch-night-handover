@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev:worker": "wrangler dev",
-    "dev:node": "tsx watch src/node.ts",
+    "dev:node": "tsx watch --env-file-if-exists=.env --env-file-if-exists=.dev.vars src/node.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",

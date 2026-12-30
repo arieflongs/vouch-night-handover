@@ -195,7 +195,46 @@ describe('strict 4xx validation & abuse guard matrix', () => {
 describe('Gemini retry, upstream errors, timeouts, and missing key (never fake 200)', () => {
   const sampleReq = makeFixtureRequest('2026-05-29', '');
 
-  it('retries once on transient 503 and succeeds when attempt 2 returns 200', async () => {
+  it('falls back across GEMINI_FALLBACK_MODELS on 503/429 and records active model', async () => {
+    const calledUrls: string[] = [];
+    const fetchFn: typeof fetch = async (input) => {
+      calledUrls.push(String(input));
+      if (calledUrls.length === 1) {
+        return new Response('temporary high demand', { status: 503 });
+      }
+      if (calledUrls.length === 2) {
+        return new Response('rate limit exceeded', { status: 429 });
+      }
+      return makeGeminiOkResponse([
+        { text: 'Room 112 aircon OOO.', priority: 'act', state: 'still_open', refs: ['evt_0002'] },
+      ]);
+    };
+
+    const gen = createGeminiGenerator({
+      apiKey: 'test-key',
+      model: 'gemini-3.5-flash-lite',
+      fallbackModels: ['gemini-3.1-flash-lite', 'gemini-3.8-flash'],
+      retryDelayMs: 1,
+      fetchFn,
+    });
+    const req = {
+      hotel: eventsFixture.hotel,
+      events: [eventsFixture.events[1]],
+      proseText: '',
+      morningDate: '2026-05-29',
+    };
+    const win = shiftWindowForMorning('2026-05-29', req.hotel.timezone);
+    const registry = buildSourceRegistry(req, win);
+    const result = await gen.generate({ request: req, registry, window: win, requestId: 'req-fb' });
+
+    expect(calledUrls).toHaveLength(3);
+    expect(calledUrls[0]).toContain('/models/gemini-3.5-flash-lite:generateContent');
+    expect(calledUrls[1]).toContain('/models/gemini-3.1-flash-lite:generateContent');
+    expect(calledUrls[2]).toContain('/models/gemini-3.8-flash:generateContent');
+    expect(result.model).toBe('gemini-3.8-flash');
+  });
+
+  it('retries once on transient 503 when no fallback models are configured', async () => {
     let calls = 0;
     const fetchFn: typeof fetch = async () => {
       calls += 1;
@@ -207,7 +246,12 @@ describe('Gemini retry, upstream errors, timeouts, and missing key (never fake 2
       ]);
     };
 
-    const gen = createGeminiGenerator({ apiKey: 'test-key', retryDelayMs: 1, fetchFn });
+    const gen = createGeminiGenerator({
+      apiKey: 'test-key',
+      fallbackModels: [],
+      retryDelayMs: 1,
+      fetchFn,
+    });
     const res = await createApp({ generator: gen }).request('/handover', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -223,22 +267,33 @@ describe('Gemini retry, upstream errors, timeouts, and missing key (never fake 2
     expect(res.status).toBe(200);
   });
 
-  it('returns 502 on persistent 429 or 503 without masquerading as empty 200', async () => {
+  it('returns sanitized 502 on persistent 429 or 503 without leaking raw upstream JSON', async () => {
     for (const upstreamStatus of [429, 503]) {
       let calls = 0;
       const fetchFn: typeof fetch = async () => {
         calls += 1;
-        return new Response('overloaded', { status: upstreamStatus });
+        return new Response('{"error":{"message":"RAW_SECRET_UPSTREAM_DETAIL"}}', {
+          status: upstreamStatus,
+        });
       };
-      const gen = createGeminiGenerator({ apiKey: 'test-key', retryDelayMs: 1, fetchFn });
+      const gen = createGeminiGenerator({
+        apiKey: 'test-key',
+        model: 'gemini-3.5-flash-lite',
+        fallbackModels: ['gemini-3.1-flash-lite', 'gemini-3.8-flash'],
+        retryDelayMs: 1,
+        fetchFn,
+      });
       const res = await createApp({ generator: gen }).request('/handover', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(sampleReq),
       });
-      expect(calls).toBe(2);
+      expect(calls).toBe(3);
       expect(res.status).toBe(502);
-      expect(((await res.json()) as { code: string }).code).toBe('LLM_UPSTREAM_ERROR');
+      const body = (await res.json()) as { code: string; error: string };
+      expect(body.code).toBe('LLM_UPSTREAM_ERROR');
+      expect(body.error).not.toContain('RAW_SECRET_UPSTREAM_DETAIL');
+      expect(body.error).toContain('temporarily unavailable');
     }
   });
 
@@ -489,5 +544,25 @@ describe('edge cases & security headers across routes', () => {
       expect(res.headers.get('X-Frame-Options')).toBe('DENY');
       expect(res.headers.get('Referrer-Policy')).toBe('no-referrer');
     }
+  });
+
+  it('ships operator-clean Browser View copy, Retry fix, and XSS deduplication', async () => {
+    const app = createApp();
+    const html = await (await app.request('/')).text();
+    const js = await (await app.request('/app.js')).text();
+
+    expect(html).not.toContain('(anti-XSS DOM rendering)');
+    const detailsStart = html.indexOf('<details id="payloadDetails">');
+    const detailsEnd = html.indexOf('</details>', detailsStart);
+    const xssBtnPos = html.indexOf('id="btnXssTest"');
+    expect(detailsStart).toBeGreaterThan(-1);
+    expect(xssBtnPos).toBeGreaterThan(detailsStart);
+    expect(xssBtnPos).toBeLessThan(detailsEnd);
+
+    expect(js).toContain('inputsDirty');
+    expect(js).toContain('body.details');
+    expect(js).toContain('Empty feed loaded (0 events, no prose log).');
+    expect(js).toContain('evt_xss_test');
+    expect(js).toContain('alreadyExists');
   });
 });
