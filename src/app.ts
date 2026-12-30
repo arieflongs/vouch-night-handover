@@ -10,6 +10,8 @@ import {
   HandoverRequestSchema,
 } from './types';
 
+export const MAX_BODY_BYTES = 512 * 1024;
+
 export type AppBindings = {
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;
@@ -45,9 +47,77 @@ export function createApp(options: CreateAppOptions = {}) {
     const requestId = crypto.randomUUID();
     const startMs = Date.now();
 
+    const contentLengthHeader = c.req.header('content-length');
+    if (contentLengthHeader) {
+      const parsedLength = Number(contentLengthHeader);
+      if (Number.isFinite(parsedLength) && parsedLength > MAX_BODY_BYTES) {
+        logStructured(
+          {
+            requestId,
+            stage: 'body_limit',
+            why: 'payload_too_large',
+            contentLength: parsedLength,
+            maxBytes: MAX_BODY_BYTES,
+            durationMs: Date.now() - startMs,
+          },
+          'warn',
+        );
+        return c.json(
+          {
+            error: 'Request body too large (max 512 KiB)',
+            code: 'PAYLOAD_TOO_LARGE',
+            requestId,
+          },
+          413,
+        );
+      }
+    }
+
+    let rawText: string;
+    try {
+      rawText = await c.req.text();
+    } catch {
+      logStructured(
+        {
+          requestId,
+          stage: 'read_body',
+          why: 'unreadable_body',
+          durationMs: Date.now() - startMs,
+        },
+        'warn',
+      );
+      return c.json(
+        { error: 'Unable to read request body', code: 'BAD_REQUEST', requestId },
+        400,
+      );
+    }
+
+    const byteLength = new TextEncoder().encode(rawText).byteLength;
+    if (byteLength > MAX_BODY_BYTES) {
+      logStructured(
+        {
+          requestId,
+          stage: 'body_limit',
+          why: 'payload_too_large',
+          byteLength,
+          maxBytes: MAX_BODY_BYTES,
+          durationMs: Date.now() - startMs,
+        },
+        'warn',
+      );
+      return c.json(
+        {
+          error: 'Request body too large (max 512 KiB)',
+          code: 'PAYLOAD_TOO_LARGE',
+          requestId,
+        },
+        413,
+      );
+    }
+
     let rawBody: unknown;
     try {
-      rawBody = await c.req.json();
+      rawBody = JSON.parse(rawText);
     } catch {
       logStructured(
         {

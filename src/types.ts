@@ -24,8 +24,8 @@ export const HotelEventSchema = z.object({
 
 export const HandoverRequestSchema = z.object({
   hotel: HotelSchema,
-  events: z.array(HotelEventSchema),
-  proseText: z.string(),
+  events: z.array(HotelEventSchema).max(500, 'Too many events (max 500)'),
+  proseText: z.string().max(200_000, 'proseText exceeds 200,000 characters'),
   morningDate: z.string().refine(isValidCalendarDate, {
     message: 'Invalid morningDate (expected valid YYYY-MM-DD)',
   }),

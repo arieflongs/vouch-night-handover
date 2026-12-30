@@ -146,6 +146,7 @@ export interface GeminiGeneratorOptions {
   apiKey: string;
   model?: string;
   timeoutMs?: number;
+  retryDelayMs?: number;
   fetchFn?: typeof fetch;
 }
 
@@ -154,7 +155,7 @@ export function createGeminiGenerator(options: GeminiGeneratorOptions): LlmGener
   const timeoutMs = options.timeoutMs ?? 25000;
   const fetchFn = options.fetchFn ?? fetch;
   const maxAttempts = 2;
-  const retryDelayMs = 600;
+  const retryDelayMs = options.retryDelayMs ?? 600;
 
   return {
     async generate(input: LlmGenerateInput): Promise<LlmGenerateResult> {
