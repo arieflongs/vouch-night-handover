@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createApp } from '../src/app';
-import { buildPromptPayload, type LlmGenerator } from '../src/gemini';
+import { createGeminiGenerator, buildPromptPayload, type LlmGenerator } from '../src/gemini';
 import { buildSourceRegistry, parseProseEntries, parseProseHeaderMorningDate } from '../src/registry';
 import {
   classifyTimestamp,
@@ -393,5 +393,220 @@ describe('Hono HTTP contract (POST /handover)', () => {
     expect(body.morningDate).toBe('2026-05-29');
     expect(body.items).toHaveLength(1);
     expect(body.sources.evt_0002.text).toBe(eventsFixture.events[1].description);
+  });
+});
+
+describe('pre-Fase-4 grounding & gemini normalization fixes', () => {
+  it('normalizes models/ prefix and sends maxOutputTokens without temperature for Gemini 3.5+', async () => {
+    let capturedUrl = '';
+    let capturedBody: Record<string, unknown> | null = null;
+    const fakeFetch: typeof fetch = async (input, init) => {
+      capturedUrl = String(input);
+      capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      items: [
+                        {
+                          text: 'Room 112 aircon remains OOO.',
+                          priority: 'act',
+                          state: 'still_open',
+                          refs: ['evt_0002'],
+                        },
+                      ],
+                      warnings: [],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    };
+
+    const req = makeFixtureRequest('2026-05-29');
+    const win = shiftWindowForMorning('2026-05-29', req.hotel.timezone);
+    const registry = buildSourceRegistry(req, win);
+    const gen = createGeminiGenerator({
+      apiKey: 'test-key-not-real',
+      model: 'models/gemini-3.5-flash-lite',
+      fetchFn: fakeFetch,
+    });
+    const res = await gen.generate({ request: req, registry, window: win, requestId: 'req-norm' });
+
+    expect(capturedUrl).toContain('/models/gemini-3.5-flash-lite:generateContent');
+    expect(capturedUrl).not.toContain('/models/models/');
+    expect(res.model).toBe('gemini-3.5-flash-lite');
+    const genCfg = (capturedBody as { generationConfig?: Record<string, unknown> } | null)?.generationConfig;
+    expect(genCfg?.maxOutputTokens).toBe(4096);
+    expect(genCfg?.temperature).toBeUndefined();
+  });
+
+  it('enforces deterministic temporal state guard when all cited refs are prior', () => {
+    const req = makeFixtureRequest('2026-05-30');
+    const win = shiftWindowForMorning('2026-05-30', req.hotel.timezone);
+    const registry = buildSourceRegistry(req, win);
+
+    const output: LlmOutput = {
+      items: [
+        {
+          text: 'Corridor leak resolved on 29 May.',
+          priority: 'fyi',
+          state: 'newly_resolved',
+          refs: ['evt_0008', 'prose_005', 'evt_0013'],
+        },
+        {
+          text: 'Room 220 early checkout still pending.',
+          priority: 'pending',
+          state: 'new_tonight',
+          refs: ['evt_0017'],
+        },
+      ],
+      warnings: [],
+    };
+
+    const result = verifyAndHydrate(output, registry, req, win, { requestId: 'req-guard' });
+    const leak = result.items.find((i) => i.refs.includes('evt_0013'));
+    const r220 = result.items.find((i) => i.refs.includes('evt_0017'));
+    expect(leak?.state).toBe('resolved_earlier');
+    expect(r220?.state).toBe('still_open');
+  });
+
+  it('does not falsely reopen evt_0008 as pending/still_open when evt_0013 resolved it', () => {
+    const req = makeFixtureRequest('2026-05-30');
+    const win = shiftWindowForMorning('2026-05-30', req.hotel.timezone);
+    const registry = buildSourceRegistry(req, win);
+
+    const output: LlmOutput = {
+      items: [
+        {
+          text: 'Room 112 aircon scheduled.',
+          priority: 'pending',
+          state: 'still_open',
+          refs: ['evt_0002', 'evt_0018', 'prose_004'],
+        },
+      ],
+      warnings: [],
+    };
+
+    const result = verifyAndHydrate(output, registry, req, win, { requestId: 'req-leak-verify' });
+    const leakItem = result.items.find((i) => i.refs.includes('evt_0008'));
+    expect(leakItem).toBeDefined();
+    expect(leakItem?.priority).toBe('fyi');
+    expect(leakItem?.state).toBe('resolved_earlier');
+    expect(leakItem?.refs).toContain('evt_0013');
+    expect(leakItem?.flags).toContain('auto_recovered_verify_resolution');
+    expect(result.warnings.some((w) => w.includes('evt_0008→evt_0013'))).toBe(true);
+  });
+
+  it('deterministically flags post-midnight relative "tomorrow" dates as ambiguous_date', () => {
+    const req = makeFixtureRequest('2026-05-30');
+    const win = shiftWindowForMorning('2026-05-30', req.hotel.timezone);
+    const registry = buildSourceRegistry(req, win);
+
+    const output: LlmOutput = {
+      items: [
+        {
+          text: 'Room 309 deposit uncollected; guest checking out.',
+          priority: 'act',
+          state: 'still_open',
+          refs: ['evt_0006', 'evt_0007', 'evt_0014', 'prose_008'],
+        },
+      ],
+      warnings: [],
+    };
+
+    const result = verifyAndHydrate(output, registry, req, win, { requestId: 'req-ambig' });
+    const r309 = result.items.find((i) => i.refs.includes('evt_0014'));
+    expect(r309?.flags).toContain('ambiguous_date');
+    expect(result.warnings.some((w) => w.includes('2026-05-30') && w.includes('2026-05-31'))).toBe(true);
+  });
+});
+
+describe('Browser View Anti-XSS & security headers (Fase 4)', () => {
+  it('serves GET / with CSP security headers and no inline scripts', async () => {
+    const app = createApp();
+    const res = await app.request('/');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toContain('text/html');
+    expect(res.headers.get('Content-Security-Policy')).toContain("script-src 'self'");
+    expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(res.headers.get('X-Frame-Options')).toBe('DENY');
+
+    const html = await res.text();
+    expect(html).toContain('<script src="/app.js" defer></script>');
+    expect(html).not.toMatch(/<script(?![^>]*\bsrc=)/i);
+  });
+
+  it('serves GET /app.js with zero unsafe DOM sinks', async () => {
+    const app = createApp();
+    const res = await app.request('/app.js');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('Content-Type')).toContain('application/javascript');
+    const js = await res.text();
+    expect(js).not.toMatch(/\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\s*\(|new\s+Function)\b/);
+    expect(js).toContain('textContent');
+  });
+
+  it('defines matching security headers in public/_headers', () => {
+    const headersFile = readFileSync(resolve(process.cwd(), 'public/_headers'), 'utf8');
+    expect(headersFile).toContain('Content-Security-Policy:');
+    expect(headersFile).toContain('X-Content-Type-Options: nosniff');
+    expect(headersFile).toContain('X-Frame-Options: DENY');
+  });
+
+  it('preserves raw HTML XSS payloads verbatim in sources without corrupting evidence', async () => {
+    const xssPayload = '<img src=x onerror="alert(1)"><script>alert("xss")</script><b>bold</b>';
+    const mockGen: LlmGenerator = {
+      async generate() {
+        return {
+          model: 'mock-gemini',
+          rawTextLength: 10,
+          output: {
+            items: [
+              {
+                text: 'Untrusted HTML note logged.',
+                priority: 'pending',
+                state: 'new_tonight',
+                refs: ['evt_xss'],
+              },
+            ],
+            warnings: [],
+          },
+        };
+      },
+    };
+
+    const res = await createApp({ generator: mockGen }).request('/handover', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        hotel: eventsFixture.hotel,
+        events: [
+          {
+            id: 'evt_xss',
+            timestamp: '2026-05-30T02:00:00+08:00',
+            type: 'guest_message',
+            room: '101',
+            guest: 'Probe',
+            description: xssPayload,
+            status: 'pending',
+          },
+        ],
+        proseText: '',
+        morningDate: '2026-05-30',
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { sources: Record<string, { text: string }> };
+    expect(body.sources.evt_xss.text).toBe(xssPayload);
   });
 });

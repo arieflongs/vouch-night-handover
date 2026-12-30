@@ -3,6 +3,7 @@ import { env } from 'hono/adapter';
 import type { LlmGenerator } from './gemini';
 import { generateHandover } from './handover';
 import { logStructured } from './logger';
+import { CLIENT_APP_JS, renderIndexHtml, SECURITY_HEADERS } from './ui';
 import {
   GroundingVerificationError,
   HandoverGenerationError,
@@ -22,12 +23,22 @@ export interface CreateAppOptions {
 export function createApp(options: CreateAppOptions = {}) {
   const app = new Hono<{ Bindings: AppBindings }>();
 
+  app.use('*', async (c, next) => {
+    await next();
+    for (const [header, value] of Object.entries(SECURITY_HEADERS)) {
+      c.header(header, value);
+    }
+  });
+
   app.get('/health', (c) => c.json({ status: 'ok' }));
 
-  app.get('/', (c) =>
-    c.html(
-      '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Vouch Night-Shift Handover</title></head><body><h1>Vouch Night-Shift Handover Service</h1><p>API is running. Browser view will be added in Fase 4.</p><p>POST <code>/handover</code> | GET <code>/health</code></p></body></html>',
-    ),
+  app.get('/', (c) => c.html(renderIndexHtml()));
+
+  app.get('/app.js', (c) =>
+    c.body(CLIENT_APP_JS, 200, {
+      'Content-Type': 'application/javascript; charset=utf-8',
+      'Cache-Control': 'no-store',
+    }),
   );
 
   app.post('/handover', async (c) => {
