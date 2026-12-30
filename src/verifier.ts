@@ -1,4 +1,4 @@
-import type { ShiftWindow } from './time';
+import { addDaysToDate, isValidCalendarDate, parseFixedOffsetMinutes, type ShiftWindow } from './time';
 import {
   GroundingVerificationError,
   type HandoverItem,
@@ -7,9 +7,97 @@ import {
   type LlmOutput,
   type Priority,
   type ItemState,
+  type RegistryEntry,
   type SourceRecord,
   type SourceRegistry,
 } from './types';
+
+const TOKEN_STOPWORDS = new Set([
+  'the',
+  'and',
+  'for',
+  'was',
+  'were',
+  'are',
+  'with',
+  'from',
+  'that',
+  'this',
+  'not',
+  'has',
+  'have',
+  'had',
+  'needs',
+  'need',
+  'room',
+  'guest',
+  'status',
+  'update',
+  'resolved',
+  'unresolved',
+  'pending',
+  'could',
+  'into',
+  'after',
+  'before',
+  'overnight',
+  'follow',
+  'placed',
+  'area',
+]);
+
+function extractTopicTokens(text: string): Set<string> {
+  const words = text.toLowerCase().match(/[a-z0-9]{3,}/g) ?? [];
+  const tokens = new Set<string>();
+  for (const w of words) {
+    if (!TOKEN_STOPWORDS.has(w)) {
+      tokens.add(w);
+    }
+  }
+  return tokens;
+}
+
+function findNewerMatchingResolvedEvent(
+  target: RegistryEntry,
+  events: RegistryEntry[],
+): RegistryEntry | null {
+  if (target.timestampMs === undefined) return null;
+  const targetType = target.type?.trim().toLowerCase() ?? '';
+  const targetRoom = target.room?.trim() || null;
+  const targetTokens = extractTopicTokens(target.text);
+
+  let latestMatch: RegistryEntry | null = null;
+
+  for (const candidate of events) {
+    if (candidate.id === target.id) continue;
+    if (candidate.timestampMs === undefined || candidate.timestampMs <= target.timestampMs) {
+      continue;
+    }
+    if (candidate.status?.trim().toLowerCase() !== 'resolved') continue;
+    if ((candidate.type?.trim().toLowerCase() ?? '') !== targetType) continue;
+
+    const candidateRoom = candidate.room?.trim() || null;
+    let matched = false;
+    if (targetRoom && candidateRoom) {
+      matched = targetRoom === candidateRoom;
+    } else {
+      const candidateTokens = extractTopicTokens(candidate.text);
+      let shared = 0;
+      for (const tok of targetTokens) {
+        if (candidateTokens.has(tok)) shared += 1;
+      }
+      matched = shared >= 2;
+    }
+
+    if (matched) {
+      if (!latestMatch || candidate.timestampMs > (latestMatch.timestampMs ?? 0)) {
+        latestMatch = candidate;
+      }
+    }
+  }
+
+  return latestMatch;
+}
 
 const PRIORITY_RANK: Record<Priority, number> = {
   act: 0,
@@ -23,6 +111,51 @@ const STATE_RANK: Record<ItemState, number> = {
   newly_resolved: 2,
   resolved_earlier: 3,
 };
+
+const POST_MIDNIGHT_RELATIVE_RE = /\btomorrow(?:\s+morning)?\b|明天(?:一早|早上)?/i;
+
+function getLocalHourAndDate(timestamp: string, timezone: string): { date: string; hour: number } | null {
+  const ms = Date.parse(timestamp);
+  if (!Number.isFinite(ms)) return null;
+
+  const fixedOffset = parseFixedOffsetMinutes(timezone);
+  if (fixedOffset !== null) {
+    const shifted = new Date(ms + fixedOffset * 60000);
+    const y = String(shifted.getUTCFullYear()).padStart(4, '0');
+    const m = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(shifted.getUTCDate()).padStart(2, '0');
+    return { date: `${y}-${m}-${d}`, hour: shifted.getUTCHours() };
+  }
+
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: timezone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(new Date(ms));
+    const map: Record<string, string> = {};
+    for (const p of parts) {
+      if (p.type !== 'literal') map[p.type] = p.value;
+    }
+    const date = `${map.year}-${map.month}-${map.day}`;
+    const hour = Number(map.hour);
+    if (!isValidCalendarDate(date) || !Number.isFinite(hour)) return null;
+    return { date, hour };
+  } catch {
+    return null;
+  }
+}
+
+function isPostMidnightRelativeDateEvent(entry: RegistryEntry, timezone: string): { date: string; hour: number } | null {
+  if (entry.kind !== 'event' || !entry.timestamp) return null;
+  if (!POST_MIDNIGHT_RELATIVE_RE.test(entry.text)) return null;
+  const local = getLocalHourAndDate(entry.timestamp, timezone);
+  if (!local || local.hour >= 7) return null;
+  return local;
+}
 
 function deduplicateStrings(values: string[]): string[] {
   const seen = new Set<string>();
@@ -126,17 +259,34 @@ export function verifyAndHydrate(
   }
 
   const recoveredIds: string[] = [];
+  const verifyResolutionIds: string[] = [];
+
   for (const requiredId of registry.openRequiredEventIds) {
     if (referencedIds.has(requiredId)) continue;
     const entry = registry.byId.get(requiredId);
     if (!entry) continue;
 
-    recoveredIds.push(requiredId);
-    referencedIds.add(requiredId);
-
     const roomLabel = entry.room ? `Room ${entry.room}` : 'Room unspecified';
     const guestLabel = entry.guest ? ` (${entry.guest})` : '';
     const statusLabel = entry.status ?? 'open';
+    const newerResolved = findNewerMatchingResolvedEvent(entry, registry.events);
+
+    if (newerResolved) {
+      verifyResolutionIds.push(`${requiredId}→${newerResolved.id}`);
+      referencedIds.add(requiredId);
+      referencedIds.add(newerResolved.id);
+      verifiedItems.push({
+        text: `[Verify prior resolution] ${roomLabel}${guestLabel} — ${entry.type ?? 'event'} (${requiredId}) has a newer resolved entry (${newerResolved.id}: ${newerResolved.text}). Verify resolved; omitted from model output.`,
+        priority: 'fyi',
+        state: newerResolved.bucket === 'tonight' ? 'newly_resolved' : 'resolved_earlier',
+        refs: [requiredId, newerResolved.id],
+        flags: ['auto_recovered_verify_resolution'],
+      });
+      continue;
+    }
+
+    recoveredIds.push(requiredId);
+    referencedIds.add(requiredId);
     verifiedItems.push({
       text: `[Auto-recovered ${statusLabel} event] ${roomLabel}${guestLabel} — ${entry.type ?? 'event'}: ${entry.text}`,
       priority: 'pending',
@@ -146,10 +296,46 @@ export function verifyAndHydrate(
     });
   }
 
+  if (verifyResolutionIds.length > 0) {
+    verifierWarnings.push(
+      `Coverage check noticed omitted prior open event(s) with newer matching resolved entries; please verify resolution: ${verifyResolutionIds.join(', ')}.`,
+    );
+  }
   if (recoveredIds.length > 0) {
     verifierWarnings.push(
       `Coverage check recovered omitted unresolved/pending event(s): ${recoveredIds.join(', ')}.`,
     );
+  }
+
+  // Deterministic post-midnight relative-date guard:
+  // Any event logged between 00:00 and 06:59 local time containing "tomorrow" / "明天"
+  // has an inherently ambiguous calendar date (same calendar morning vs next morning).
+  const ambiguousEventWarnings: string[] = [];
+  const flaggedAmbiguousEventIds = new Set<string>();
+  for (const item of verifiedItems) {
+    for (const ref of item.refs) {
+      const entry = registry.byId.get(ref);
+      if (!entry) continue;
+      const local = isPostMidnightRelativeDateEvent(entry, request.hotel.timezone);
+      if (!local) continue;
+
+      const flags = item.flags ? [...item.flags] : [];
+      if (!flags.includes('ambiguous_date')) {
+        flags.push('ambiguous_date');
+        item.flags = flags;
+      }
+
+      if (!flaggedAmbiguousEventIds.has(ref)) {
+        flaggedAmbiguousEventIds.add(ref);
+        const nextDay = addDaysToDate(local.date, 1);
+        ambiguousEventWarnings.push(
+          `Ambiguous relative date in ${ref} (logged ${entry.timestamp} after midnight): "tomorrow" could mean ${local.date} morning (shift end) or ${nextDay} morning (literal next calendar day). Verify exact date with guest/PMS.`,
+        );
+      }
+    }
+  }
+  if (ambiguousEventWarnings.length > 0) {
+    verifierWarnings.push(...ambiguousEventWarnings);
   }
 
   // Action-first ordering (stable sort within equal priority/state).

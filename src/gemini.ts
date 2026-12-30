@@ -93,13 +93,13 @@ export function buildPromptPayload(
     '   - "act": urgent, unresolved, compliance/safety/deadline overdue, disputes, locked passports/valuables, contradictions requiring immediate verification, or unapproved charges.',
     '   - "pending": awaiting follow-up, confirmation, vendor/repair, manager approval, refund/invoice, or incomplete guest/room details.',
     '   - "fyi": resolved routine items, awareness-only notes, parcels held, or intentionally waived policies.',
-    '4. CROSS-NIGHT RECONCILIATION: Combine related entries across structured events AND free-text prose (including non-English languages such as Mandarin) into ONE coherent thread citing ALL relevant refs. Assign `state` strictly as:',
+    '4. CROSS-NIGHT RECONCILIATION: Combine related entries across structured events AND free-text prose (including non-English languages such as Mandarin) into ONE coherent thread citing ALL relevant refs. When a prior open issue was later resolved, DO NOT drop the thread — include a concise `fyi` summary item citing ALL event and prose IDs from that thread together so earlier `unresolved` IDs remain accounted for and are never orphaned. Keep distinct unresolved/pending issues for the same room/guest clearly stated (e.g., both booking-name/OTA verification and uncollected deposit). Assign `state` strictly as:',
     '   - "still_open": opened prior to this shift and still unresolved/pending/disputed.',
     '   - "newly_resolved": opened prior to this shift and confirmed resolved during [TONIGHT] shift.',
     '   - "new_tonight": originated during [TONIGHT] shift and not a prior-night carry-over.',
     '   - "resolved_earlier": opened and confirmed resolved prior to this shift.',
     '5. MULTILINGUAL: Translate non-English content accurately into concise, actionable English in `text`. Never drop non-English issues.',
-    '6. RELATIVE DATES & AMBIGUITY: Anchor every relative phrase (e.g., "tomorrow morning", "today", "tonight", "明天一早", "昨晚") to the entry\'s OWN timestamp or section shiftMorningDate — NEVER rewrite it as "this morning", "today", or shift it to the target morningDate when the entry is from a prior night. Explicitly state the original entry\'s date/shift and note whether follow-up is unconfirmed (e.g., "stated \'tomorrow morning\' in the 27–28 May log; no resolution logged"). If two entries conflict or leave a departure/checkout date ambiguous, explicitly flag it in `text`, `flags` (include "ambiguous_date"), and `warnings`.',
+    '6. RELATIVE DATES & AMBIGUITY: Anchor every relative phrase (e.g., "tomorrow morning", "today", "tonight", "明天一早", "昨晚") to the entry\'s OWN timestamp or section shiftMorningDate — NEVER rewrite it as "this morning", "today", or shift it to the target morningDate when the entry is from a prior night. Explicitly state the original entry\'s date/shift and note whether follow-up is unconfirmed (e.g., "stated \'tomorrow morning\' in the 27–28 May log; no resolution logged"). CRITICAL: If an entry logged after midnight (00:00–06:59) uses relative phrases like "tomorrow" or "tomorrow morning", OR if a relative departure/checkout phrase conflicts with an earlier length-of-stay or check-in calculation, treat the date as AMBIGUOUS — explicitly state BOTH plausible calendar dates in `text`, add "ambiguous_date" to `flags`, and add a clear warning to `warnings`. Never silently pick one date or shift it to `morningDate`.',
     '7. CONTRADICTIONS, UNAPPROVED FEES & WAIVERS:',
     '   - Surface contradictions explicitly (e.g., PMS shows in-house while physical check finds room empty/unslept) with flag "contradiction".',
     '   - Never present a proposed fee/credit without evidence/approval as approved; flag it (e.g. "unapproved_charge", "missing_evidence").',
@@ -150,7 +150,7 @@ export interface GeminiGeneratorOptions {
 }
 
 export function createGeminiGenerator(options: GeminiGeneratorOptions): LlmGenerator {
-  const model = options.model?.trim() || 'gemini-3.5-flash-lite';
+  const model = (options.model?.trim() || 'gemini-3.5-flash-lite').replace(/^models\//i, '');
   const timeoutMs = options.timeoutMs ?? 25000;
   const fetchFn = options.fetchFn ?? fetch;
   const maxAttempts = 2;
@@ -169,6 +169,7 @@ export function createGeminiGenerator(options: GeminiGeneratorOptions): LlmGener
       const generationConfig: Record<string, unknown> = {
         responseMimeType: 'application/json',
         responseSchema: GEMINI_RESPONSE_SCHEMA,
+        maxOutputTokens: 4096,
       };
       if (isLegacySamplingModel) {
         generationConfig.temperature = 0;
