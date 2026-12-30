@@ -78,10 +78,22 @@ export function verifyAndHydrate(
       );
     }
 
+    let state = item.state;
+    // Deterministic temporal state guard: an item whose cited evidence is ALL from
+    // prior nights cannot be "newly_resolved" or "new_tonight" for the current shift.
+    const allRefsPrior = validRefs.every((ref) => registry.byId.get(ref)?.bucket === 'prior');
+    if (allRefsPrior) {
+      if (state === 'newly_resolved') {
+        state = 'resolved_earlier';
+      } else if (state === 'new_tonight') {
+        state = 'still_open';
+      }
+    }
+
     const verifiedItem: HandoverItem = {
       text: item.text.trim(),
       priority: item.priority,
-      state: item.state,
+      state,
       refs: validRefs,
     };
     if (item.flags && item.flags.length > 0) {

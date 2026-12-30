@@ -99,12 +99,12 @@ export function buildPromptPayload(
     '   - "new_tonight": originated during [TONIGHT] shift and not a prior-night carry-over.',
     '   - "resolved_earlier": opened and confirmed resolved prior to this shift.',
     '5. MULTILINGUAL: Translate non-English content accurately into concise, actionable English in `text`. Never drop non-English issues.',
-    '6. RELATIVE DATES & AMBIGUITY: Anchor relative phrases (e.g., "tomorrow morning", "tonight", "明天一早") to the entry\'s OWN timestamp or section shiftMorningDate — NEVER silently shift them to the selected handover morningDate. If two entries conflict or leave a departure/checkout date ambiguous, explicitly flag it in `text`, `flags` (e.g. "ambiguous_date"), and `warnings`.',
+    '6. RELATIVE DATES & AMBIGUITY: Anchor every relative phrase (e.g., "tomorrow morning", "today", "tonight", "明天一早", "昨晚") to the entry\'s OWN timestamp or section shiftMorningDate — NEVER rewrite it as "this morning", "today", or shift it to the target morningDate when the entry is from a prior night. Explicitly state the original entry\'s date/shift and note whether follow-up is unconfirmed (e.g., "stated \'tomorrow morning\' in the 27–28 May log; no resolution logged"). If two entries conflict or leave a departure/checkout date ambiguous, explicitly flag it in `text`, `flags` (include "ambiguous_date"), and `warnings`.',
     '7. CONTRADICTIONS, UNAPPROVED FEES & WAIVERS:',
     '   - Surface contradictions explicitly (e.g., PMS shows in-house while physical check finds room empty/unslept) with flag "contradiction".',
     '   - Never present a proposed fee/credit without evidence/approval as approved; flag it (e.g. "unapproved_charge", "missing_evidence").',
     '   - Distinguish intentional policy waivers (e.g., prepaid rate plan waives deposit) from missing/declined deposits — keep intentional waivers as `fyi` so staff do not double-charge.',
-    '8. INCOMPLETE ENTRIES & COVERAGE: Never silently omit any event whose status is `unresolved` or `pending`, nor any actionable prose entry. Flag missing room/guest identifiers explicitly (e.g. "incomplete_entry").',
+    '8. INCOMPLETE ENTRIES & COVERAGE: Never silently omit any event whose status is `unresolved` or `pending`, nor any actionable or unconfirmed prose entry (including complaints where room/guest is unknown or staff assumed it resolved without confirmation). Flag missing room/guest identifiers explicitly with flag "incomplete_entry" and state what is missing.',
     '9. OUTPUT FORMAT: Return valid JSON matching the schema with `items` (ordered action-first: act, then pending, then fyi) and `warnings`.',
   ].join('\n');
 
@@ -150,9 +150,11 @@ export interface GeminiGeneratorOptions {
 }
 
 export function createGeminiGenerator(options: GeminiGeneratorOptions): LlmGenerator {
-  const model = options.model?.trim() || 'gemini-2.5-flash';
+  const model = options.model?.trim() || 'gemini-3.5-flash-lite';
   const timeoutMs = options.timeoutMs ?? 25000;
   const fetchFn = options.fetchFn ?? fetch;
+  const maxAttempts = 2;
+  const retryDelayMs = 600;
 
   return {
     async generate(input: LlmGenerateInput): Promise<LlmGenerateResult> {
@@ -163,59 +165,91 @@ export function createGeminiGenerator(options: GeminiGeneratorOptions): LlmGener
       );
 
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-      const controller = new AbortController();
-      const timeoutHandle = setTimeout(() => controller.abort(), timeoutMs);
-
-      let response: Response;
-      try {
-        response = await fetchFn(url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-goog-api-key': options.apiKey,
-          },
-          body: JSON.stringify({
-            systemInstruction: {
-              parts: [{ text: systemInstruction }],
-            },
-            contents: [
-              {
-                role: 'user',
-                parts: [{ text: userPrompt }],
-              },
-            ],
-            generationConfig: {
-              temperature: 0,
-              responseMimeType: 'application/json',
-              responseSchema: GEMINI_RESPONSE_SCHEMA,
-            },
-          }),
-          signal: controller.signal,
-        });
-      } catch (err) {
-        if (err instanceof Error && err.name === 'AbortError') {
-          throw new HandoverGenerationError(
-            `Gemini request timed out after ${timeoutMs}ms`,
-            'LLM_TIMEOUT',
-            504,
-            err,
-          );
-        }
-        throw new HandoverGenerationError(
-          'Failed to reach Gemini API',
-          'LLM_NETWORK_ERROR',
-          502,
-          err,
-        );
-      } finally {
-        clearTimeout(timeoutHandle);
+      const isLegacySamplingModel = /^gemini-(1\.|2\.)/i.test(model);
+      const generationConfig: Record<string, unknown> = {
+        responseMimeType: 'application/json',
+        responseSchema: GEMINI_RESPONSE_SCHEMA,
+      };
+      if (isLegacySamplingModel) {
+        generationConfig.temperature = 0;
       }
 
-      if (!response.ok) {
+      const requestBody = JSON.stringify({
+        systemInstruction: {
+          parts: [{ text: systemInstruction }],
+        },
+        contents: [
+          {
+            role: 'user',
+            parts: [{ text: userPrompt }],
+          },
+        ],
+        generationConfig,
+      });
+
+      const deadline = Date.now() + timeoutMs;
+      let response: Response | null = null;
+      let lastUpstreamMessage = '';
+
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        const remainingMs = Math.max(1000, deadline - Date.now());
+        const controller = new AbortController();
+        const timeoutHandle = setTimeout(() => controller.abort(), remainingMs);
+
+        try {
+          response = await fetchFn(url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': options.apiKey,
+            },
+            body: requestBody,
+            signal: controller.signal,
+          });
+        } catch (err) {
+          if (err instanceof Error && err.name === 'AbortError') {
+            throw new HandoverGenerationError(
+              `Gemini request timed out after ${timeoutMs}ms`,
+              'LLM_TIMEOUT',
+              504,
+              err,
+            );
+          }
+          if (attempt < maxAttempts && deadline - Date.now() > retryDelayMs + 1000) {
+            await delay(retryDelayMs);
+            continue;
+          }
+          throw new HandoverGenerationError(
+            'Failed to reach Gemini API',
+            'LLM_NETWORK_ERROR',
+            502,
+            err,
+          );
+        } finally {
+          clearTimeout(timeoutHandle);
+        }
+
+        if (response.ok) {
+          break;
+        }
+
         const bodyPreview = await response.text().catch(() => '');
         const clipped = bodyPreview.slice(0, 300).replace(/\s+/g, ' ').trim();
+        lastUpstreamMessage = `Gemini API returned HTTP ${response.status}${clipped ? `: ${clipped}` : ''}`;
+
+        const isTransient = response.status === 429 || response.status === 503;
+        if (isTransient && attempt < maxAttempts && deadline - Date.now() > retryDelayMs + 1500) {
+          await delay(retryDelayMs * attempt);
+          response = null;
+          continue;
+        }
+
+        throw new HandoverGenerationError(lastUpstreamMessage, 'LLM_UPSTREAM_ERROR', 502);
+      }
+
+      if (!response || !response.ok) {
         throw new HandoverGenerationError(
-          `Gemini API returned HTTP ${response.status}${clipped ? `: ${clipped}` : ''}`,
+          lastUpstreamMessage || 'Gemini API failed after retries',
           'LLM_UPSTREAM_ERROR',
           502,
         );
@@ -271,6 +305,10 @@ export function createGeminiGenerator(options: GeminiGeneratorOptions): LlmGener
       };
     },
   };
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function extractCandidateText(payload: unknown): string | null {
